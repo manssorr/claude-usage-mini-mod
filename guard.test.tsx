@@ -23,7 +23,7 @@ const BAND = {
   props: {},
 } as const
 
-async function setup($: any, on: any, filled: string[] = []) {
+async function setup($: any, on: any, filled: string[] = [], surface: 'desktop' | 'terminal' = 'desktop') {
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.store(on)
   // Before the first reply the session has no API usage yet.
@@ -33,7 +33,7 @@ async function setup($: any, on: any, filled: string[] = []) {
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.measure', (_: any, e: any) => ({ changed: e.changed }))
   on('prompt.fill', (_: any, e: any) => (filled.push(e.text), { isFilled: true }))
-  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.session.start({ cwd: '/', surface, isInteractive: true })
   // A response arrives: the mod notes the cache time.
   current = usage
   await $.session.measure({ ...usage, changed: ['context'] })
@@ -224,4 +224,54 @@ test('Send anyway sends the held prompt and clears it from the box, but keeps a 
   await clock.settle()
   await ui2.unmount()
   expect(filled[filled.length - 1]).toBe('my new words')
+})
+
+// On the terminal the band's Buttons cannot take keys, so the guard asks in the AskUserQuestion dialog.
+function answering(on: any, answer: string | null) {
+  const asked: string[][] = []
+  on('tool.call', { tool: 'AskUserQuestion' }, (_: any, e: any) => {
+    const q = e.questions[0]
+    asked.push(q.options.map((o: any) => o.label))
+    if (answer === null) return { deny: 'dismissed' }
+    return { result: { questions: e.questions, answers: { [q.question]: answer } } }
+  })
+  return asked
+}
+
+test('terminal: a cold send asks in the dialog, and Send anyway sends it', async ($, on) => {
+  const entered: string[] = []
+  on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+  const asked = answering(on, 'Send anyway')
+  const clock = await setup($, on, [], 'terminal')
+  await clock.advance(61 * MINUTE)
+  const r: any = await send($, 'fix the login bug')
+  expect(asked).toEqual([['Compact & send', 'Send anyway', 'Edit compact prompt', 'Cancel']])
+  expect(r.drop).toBe(undefined)
+  expect(entered).toEqual(['fix the login bug'])
+})
+
+for (const answer of ['Cancel', null] as const) {
+  test(`terminal: ${answer ?? 'a dismissed dialog'} sends nothing and keeps the text in the box`, async ($, on) => {
+    const entered: string[] = []
+    const filled: string[] = []
+    on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+    answering(on, answer)
+    const clock = await setup($, on, filled, 'terminal')
+    await clock.advance(61 * MINUTE)
+    const r: any = await send($, 'fix the login bug')
+    expect(typeof r.drop).toBe('string')
+    expect(entered).toEqual([])
+    expect(filled.at(-1)).toBe('fix the login bug')
+  })
+}
+
+test('terminal: Edit compact prompt puts the /compact line in the box', async ($, on) => {
+  const filled: string[] = []
+  on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
+  answering(on, 'Edit compact prompt')
+  const clock = await setup($, on, filled, 'terminal')
+  await clock.advance(61 * MINUTE)
+  const r: any = await send($, 'fix the login bug')
+  expect(typeof r.drop).toBe('string')
+  expect(filled.at(-1)?.startsWith('/compact ')).toBe(true)
 })

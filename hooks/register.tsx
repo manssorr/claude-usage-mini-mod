@@ -196,6 +196,44 @@ async function holdReason($: EngineInterface, e: { text: string; attachments?: r
   return `Held: cache cold (${tok(tokens)}). Pick an option above the prompt.`
 }
 
+// The band's Buttons take keys on the terminal only after ctrl+x tab or a fullscreen click,
+// so a person there cannot reach them. On the terminal the guard asks in the engine's own
+// dialog instead (arrow keys and Enter), as cache-tax does. The surface comes from session.start
+// and the last band drawing. Unknown counts as the terminal, because the dialog works everywhere.
+let lastSurface: string | undefined
+const bandIsReachable = () => lastSurface === 'desktop' || lastSurface === 'mobile'
+
+const ASK = { compact: 'Compact & send', send: 'Send anyway', edit: 'Edit compact prompt', cancel: 'Cancel' } as const
+
+// Asks what to do with a held prompt. Returns 'send' to send it now, or the drop reason.
+async function askHeld($: EngineInterface, held: Pending): Promise<'send' | string> {
+  const answer = await $.ui
+    .ask(`Cache is cold. Sending now writes ${tok(held.tokens)} tokens to the cache again. What do you want to do?`, {
+      header: 'Cache cold',
+      options: [ASK.compact, ASK.send, ASK.edit, ASK.cancel],
+    })
+    .catch(() => ASK.cancel)
+
+  if (answer === ASK.send) {
+    await update($, pending, () => null)
+    const box = await $.prompt.read().catch(() => undefined)
+    if (box?.text?.trim() === held.text.trim()) await $.prompt.fill({ text: '' }).catch(() => undefined)
+    return 'send'
+  }
+  if (answer === ASK.compact) {
+    // Not awaited: the compaction must start after this hook returns, not inside it.
+    void compactAndSend($, held).catch(() => undefined)
+    return 'Compacting first. Your prompt sends by itself after.'
+  }
+  if (answer === ASK.edit) {
+    await manualCompact($, held)
+    return 'Edit the /compact line in the box and press Enter. Your prompt sends after the compaction.'
+  }
+  // Cancel, Escape, or free text under "Other": keep the prompt in the box, send nothing.
+  await update($, pending, () => null)
+  return 'Not sent. Your prompt is back in the box.'
+}
+
 const LABEL: Record<string, string> = { five_hour: '5h', seven_day: '7d', spend_limit: '$' }
 
 // Ring fills. These hex values read on both light and dark backgrounds.
@@ -219,6 +257,7 @@ export const register: Register = on => {
   let ticker: Timer | undefined
 
   on('session.start', async ($, e, next) => {
+    lastSurface = e.surface ?? undefined
     await refresh($, true)
     ticker?.cancel()
     ticker = $.clock.every(MINUTE, async () => {
@@ -238,7 +277,14 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     if (e.origin?.kind !== 'composer' || e.command) return next(e)
     const drop = await holdReason($, e).catch(() => undefined)
-    return drop === undefined ? next(e) : { drop }
+    if (drop === undefined) return next(e)
+    // A new cold hold on the terminal: ask in the dialog, not the unreachable band.
+    const held = await read($, pending).catch(() => null)
+    if (!bandIsReachable() && held?.phase === 'idle' && held.text === e.text) {
+      const choice = await askHeld($, held)
+      return choice === 'send' ? next(e) : { drop: choice }
+    }
+    return { drop }
   })
 
   // The person sent the suggested /compact line: the band stops asking for it.
@@ -266,6 +312,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    lastSurface = e.surface
     const s = await read($, snapshot)
     if (e.props.hasSurvey || s === null) return next(e)
 
