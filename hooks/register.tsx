@@ -7,8 +7,10 @@ const snapshot = atom({ plugin: 'usage-mini', key: 'snapshot' } as const, null)
 const pending = atom({ plugin: 'usage-mini', key: 'pending' } as const, null)
 
 const MINUTE = 60_000
-// This account's Claude Code requests write 1-hour cache entries (ephemeral_1h).
-const CACHE_TTL_MS = 60 * MINUTE
+// How long the prompt cache keeps a conversation warm after each response.
+// The cacheTtl option sets it: 1h (ephemeral_1h, the default) or 5m.
+const TTL_MS = { '1h': 60 * MINUTE, '5m': 5 * MINUTE } as const
+let cacheTtlMs: number = TTL_MS['1h']
 
 // The guard holds a prompt back only when a cold send would re-cache at least this many tokens.
 const GUARD_MIN_TOKENS = 50_000
@@ -23,10 +25,15 @@ const compactPrompt = (next: string): string =>
 // The cache's age is only known when this mod saw the response arrive.
 // It keeps that time per session in $.store, so a reopened session still knows it.
 type SavedCache = { signature: string; at: number }
+
+// On a resume or fork, classic.SessionStart says how long ago the last response came.
+// That gives the cache time when the store has none for this response.
+let resumedAt: number | undefined
+let resumedTokens: number | undefined
 const cacheKey = (sessionId: string) => `cache:${sessionId}`
 
 const isCold = (s: Snapshot): boolean =>
-  s.cache?.at !== undefined && s.now - s.cache.at >= CACHE_TTL_MS
+  s.cache?.at !== undefined && s.now - s.cache.at >= cacheTtlMs
 
 // 63k, 301k, 1.2M
 const tok = (n: number): string =>
@@ -69,15 +76,18 @@ async function refresh($: EngineInterface, isStart: boolean) {
           : isStart
             ? saved?.signature === signature
               ? saved.at
-              : undefined
+              : resumedAt
             : now
-      if (at !== undefined && !isStart) toSave = { signature, at }
+      if (at !== undefined && (!isStart || at === resumedAt)) toSave = { signature, at }
       cache = {
         signature,
         promptTokens,
         hitPercent: promptTokens > 0 ? Math.round((api.cache_read_input_tokens / promptTokens) * 100) : 0,
         at,
       }
+    } else if (isStart && resumedAt !== undefined && resumedTokens) {
+      // No usage from the API yet: the resumed transcript's own size stands in.
+      cache = { signature: 'resume', promptTokens: resumedTokens, hitPercent: 0, at: resumedAt }
     }
     const limits: Limit[] = usage.rateLimits.map(l => ({
       kind: l.kind,
@@ -194,7 +204,7 @@ async function holdReason($: EngineInterface, e: { text: string; attachments?: r
   // A prompt with attachments goes through: dropping it would lose the images.
   else if (held?.phase === 'compacting' && !e.attachments?.length) {
     // The terminal puts a dropped prompt back by itself. A fill there makes a second copy.
-    if (bandIsReachable()) await $.prompt.fill({ text: e.text }).catch(() => undefined)
+    if (await bandIsReachable($)) await $.prompt.fill({ text: e.text }).catch(() => undefined)
     return 'Held: compaction is running. Your prompt is back in the box.'
   }
   // The same text sent again while held means "send anyway".
@@ -211,27 +221,41 @@ async function holdReason($: EngineInterface, e: { text: string; attachments?: r
   if (!s || !isCold(s) || tokens < GUARD_MIN_TOKENS || e.attachments?.length) return undefined
 
   await update($, pending, () => ({ text: e.text, tokens, phase: 'idle' as const }))
-  if (bandIsReachable()) await $.prompt.fill({ text: e.text }).catch(() => undefined)
+  if (await bandIsReachable($)) await $.prompt.fill({ text: e.text }).catch(() => undefined)
   return `Held: cache cold (${tok(tokens)}). Pick an option above the prompt.`
 }
 
 // The band's Buttons take keys on the terminal only after ctrl+x tab or a fullscreen click,
 // so a person there cannot reach them. On the terminal the guard asks in the engine's own
-// dialog instead (arrow keys and Enter), as cache-tax does. The surface comes from session.start
-// and the last band drawing. Unknown counts as the terminal, because the dialog works everywhere.
-let lastSurface: string | undefined
-const bandIsReachable = () => lastSurface === 'desktop' || lastSurface === 'mobile'
+// dialog instead (arrow keys and Enter), as cache-tax does. One session can draw on a terminal
+// and a phone at once, so the guard uses the band only when no terminal is attached.
+// Unknown counts as the terminal, because the dialog works everywhere.
+let startSurface: string | undefined
+async function bandIsReachable($: EngineInterface): Promise<boolean> {
+  const list = await $.session.surfaces().catch(() => [] as readonly string[])
+  const all = list.length > 0 ? list : startSurface ? [startSurface] : []
+  return all.length > 0 && all.every(x => x === 'desktop' || x === 'mobile')
+}
 
 const ASK = { compact: 'Compact & send', send: 'Send anyway', edit: 'Edit compact prompt', cancel: 'Cancel' } as const
 
 // Asks what to do with a held prompt. Returns 'send' to send it now, or the drop reason.
 async function askHeld($: EngineInterface, held: Pending): Promise<'send' | string> {
+  const sid = await $.session.id()
   const answer = await $.ui
     .ask(`Cache is cold. Sending now writes ${tok(held.tokens)} tokens to the cache again. What do you want to do?`, {
       header: 'Cache cold',
       options: [ASK.compact, ASK.send, ASK.edit, ASK.cancel],
     })
     .catch(() => ASK.cancel)
+
+  // A person can take minutes to answer. If /clear or a resume moved the session meanwhile,
+  // the answer is for the old conversation: send nothing, and keep the text in the box.
+  if ((await $.session.id()) !== sid) {
+    await update($, pending, () => null)
+    afterDrop($, () => putBack($, held.text))
+    return 'Not sent: the conversation changed while the question was open. Your prompt is back in the box.'
+  }
 
   if (answer === ASK.send) {
     await update($, pending, () => null)
@@ -250,13 +274,33 @@ async function askHeld($: EngineInterface, held: Pending): Promise<'send' | stri
     afterDrop($, () => manualCompact($, held))
     return 'Edit the /compact line in the box and press Enter. Your prompt sends after the compaction.'
   }
-  // Cancel, Escape, or free text under "Other": the prompt stays in the box once, and nothing is sent.
   await update($, pending, () => null)
-  afterDrop($, async () => {
-    const box = await $.prompt.read().catch(() => undefined)
-    if (!box?.text?.trim() || onlyHeld(box.text, held.text)) await $.prompt.fill({ text: held.text }).catch(() => undefined)
-  })
+  // Free text typed under "Other" becomes the new draft. Enter sends it, and the guard asks again.
+  if (answer !== ASK.cancel && answer.trim()) {
+    afterDrop($, () => $.prompt.fill({ text: answer }).catch(() => undefined))
+    return 'Not sent. Your typed answer is in the box as the new prompt.'
+  }
+  // Cancel or Escape: the prompt stays in the box once, and nothing is sent.
+  afterDrop($, () => putBack($, held.text))
   return 'Not sent. Your prompt is back in the box.'
+}
+
+// Puts the held text in the box once: over an empty box, or over copies of the same text.
+async function putBack($: EngineInterface, text: string) {
+  const box = await $.prompt.read().catch(() => undefined)
+  if (!box?.text?.trim() || onlyHeld(box.text, text)) await $.prompt.fill({ text }).catch(() => undefined)
+}
+
+// Stops a held prompt from sending: the /usage-mini cancel command, and the band's Cancel button.
+async function cancelHeld($: EngineInterface): Promise<boolean> {
+  const held = await read($, pending)
+  if (!held) return false
+  await update($, pending, () => null)
+  // The /compact line the guard put in the box goes, and the held text comes back.
+  const box = await $.prompt.read().catch(() => undefined)
+  if (!box?.text?.trim() || box.text.startsWith('/compact ') || onlyHeld(box.text, held.text))
+    await $.prompt.fill({ text: held.text }).catch(() => undefined)
+  return true
 }
 
 const LABEL: Record<string, string> = { five_hour: '5h', seven_day: '7d', spend_limit: '$' }
@@ -278,11 +322,25 @@ const ring = (pct: number, color: string): string => {
   )
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
   let ticker: Timer | undefined
+  cacheTtlMs = options.cacheTtl === '5m' ? TTL_MS['5m'] : TTL_MS['1h']
+
+  // Resume or fork: the cache time comes from the age of the last response.
+  on('classic.SessionStart', async ($, e, next) => {
+    if ((e.source === 'resume' || e.source === 'fork') && typeof e.seconds_since_last_response === 'number') {
+      resumedAt = (await $.clock.now()) - e.seconds_since_last_response * 1000
+      resumedTokens = e.context_tokens
+      await refresh($, true).catch(() => undefined)
+    }
+    return next(e)
+  })
 
   on('session.start', async ($, e, next) => {
-    lastSurface = e.surface ?? undefined
+    startSurface = e.surface ?? undefined
+    await $.command
+      .register({ name: 'usage-mini', description: 'usage-mini guard: "cancel" stops a held prompt from sending' })
+      .catch(() => undefined)
     await refresh($, true)
     ticker?.cancel()
     ticker = $.clock.every(MINUTE, async () => {
@@ -290,6 +348,13 @@ export const register: Register = on => {
       await update($, snapshot, s => (s ? { ...s, now } : s))
     })
     return next(e)
+  })
+
+  // /usage-mini cancel: the keyboard way to the band's Cancel, for the terminal.
+  on('command.run', { command: 'usage-mini' }, async ($, e) => {
+    const arg = (e.args ?? '').trim()
+    if (arg !== 'cancel') return { text: 'Usage: /usage-mini cancel (stops a held prompt from sending).' }
+    return { text: (await cancelHeld($)) ? 'Held prompt cancelled. It is back in the box.' : 'No prompt is held.' }
   })
 
   on('session.measure', async ($, e, next) => {
@@ -305,7 +370,7 @@ export const register: Register = on => {
     if (drop === undefined) return next(e)
     // A new cold hold on the terminal: ask in the dialog, not the unreachable band.
     const held = await read($, pending).catch(() => null)
-    if (!bandIsReachable() && held?.phase === 'idle' && held.text === e.text) {
+    if (!(await bandIsReachable($)) && held?.phase === 'idle' && held.text === e.text) {
       const choice = await askHeld($, held)
       return choice === 'send' ? next(e) : { drop: choice }
     }
@@ -337,7 +402,6 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    lastSurface = e.surface
     const s = await read($, snapshot)
     if (e.props.hasSurvey || s === null) return next(e)
 
@@ -353,6 +417,21 @@ export const register: Register = on => {
           : phase === 'manual'
             ? 'Edit the /compact prompt in the box and send it. Your held prompt goes out after the compaction.'
             : `Cache is cold. Sending now writes ${tok(held.tokens)} tokens to the cache again. Held: "${preview}"`
+      // The terminal cannot reach the band's Buttons: it shows the keyboard way instead.
+      if (e.surface === 'terminal') {
+        const hint =
+          phase === 'idle'
+            ? 'Press Enter on the same text to send it anyway, or type /usage-mini cancel.'
+            : phase === 'manual'
+              ? 'Type /usage-mini cancel to keep your prompt and drop the /compact line.'
+              : "Type /usage-mini cancel so it does not send after."
+        return (
+          <Box flexDirection="column" paddingX="sm">
+            <Text color={phase === 'idle' ? 'warning' : undefined} weight="semibold">{`⚠ ${message}`}</Text>
+            <Text dimColor>{hint}</Text>
+          </Box>
+        )
+      }
       return (
         <Box flexDirection="column" gap="xs" paddingX="sm">
           <Text color={phase === 'idle' ? 'warning' : undefined} weight="semibold">{`⚠ ${message}`}</Text>
@@ -376,10 +455,7 @@ export const register: Register = on => {
             <Button
               key="cancel"
               role="dismiss"
-              onPress={async () => {
-                await update($, pending, () => null)
-                await $.prompt.fill({ text: held.text }).catch(() => undefined)
-              }}
+              onPress={() => void cancelHeld($)}
             >
               {phase === 'compacting' || phase === 'running' ? "Don't send after" : 'Cancel'}
             </Button>
@@ -430,9 +506,9 @@ export const register: Register = on => {
       if (!s.cache || s.cache.at === undefined) {
         row2.push(item('cache', ring(0, HEX.cold), 'Cache unknown', 'Cache', '–', 'waiting for a reply'))
       } else {
-        const msLeft = Math.max(0, CACHE_TTL_MS - (s.now - s.cache.at))
+        const msLeft = Math.max(0, cacheTtlMs - (s.now - s.cache.at))
         const isWarm = msLeft > 0
-        const warmth = (msLeft / CACHE_TTL_MS) * 100
+        const warmth = (msLeft / cacheTtlMs) * 100
         row2.push(
           item(
             'cache',
@@ -484,7 +560,7 @@ export const register: Register = on => {
     if (!s.cache || s.cache.at === undefined) {
       line2.push(<Text key="cache-w" dimColor>– waiting for a reply</Text>)
     } else {
-      const msLeft = CACHE_TTL_MS - (s.now - s.cache.at)
+      const msLeft = cacheTtlMs - (s.now - s.cache.at)
       const isWarm = msLeft > 0
       line2.push(
         <Text key="cache-s" color={isWarm ? 'success' : 'error'}>{isWarm ? `● warm ${left(msLeft)}` : '● cold'}</Text>,

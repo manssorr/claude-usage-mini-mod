@@ -65,7 +65,12 @@ test('a cold cache holds a large send, and Enter again sends it', async ($, on) 
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface } as any)
     expect((await ui.find({ type: 'Text', text: /Cache is cold/ }))?.text).toContain('120k')
-    expect(await ui.find({ type: 'Button', text: /Compact & send/ })).toBeTruthy()
+    if (surface === 'desktop') expect(await ui.find({ type: 'Button', text: /Compact & send/ })).toBeTruthy()
+    // The terminal cannot reach Buttons: it shows the keyboard way.
+    else {
+      expect(await ui.find({ type: 'Button', text: /Compact & send/ })).toBeFalsy()
+      expect((await ui.find({ type: 'Text', text: /usage-mini cancel/ }))?.text).toBeTruthy()
+    }
     await ui.unmount()
   }
 
@@ -303,4 +308,108 @@ test('terminal: Compact & send leaves no copy in the box, even when the terminal
 
   expect(boxText()).toBe('')
   expect(entered).toEqual(['fix the login bug'])
+})
+
+test('terminal: a compaction the engine refuses falls back to the /compact line', async ($, on) => {
+  const filled: string[] = []
+  const entered: string[] = []
+  on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+  on('session.compact', () => {
+    throw new Error('$.session.compact: not available in a headless (-p / SDK) session yet: compaction here runs inside a turn (a /compact prompt)')
+  })
+  answering(on, 'Compact & send')
+  const clock = await setup($, on, filled, 'terminal')
+  await clock.advance(61 * MINUTE)
+  await send($, 'fix the login bug')
+  await clock.advance(1000)
+  expect(filled.at(-1)?.startsWith('/compact ')).toBe(true)
+  expect(entered).toEqual([])
+  // /usage-mini cancel drops the /compact line and gives the prompt back.
+  const r: any = await $.command.run({ command: 'usage-mini', args: 'cancel' } as any)
+  expect(r.text).toContain('cancelled')
+  expect(filled.at(-1)).toBe('fix the login bug')
+})
+
+test('terminal: a typed answer under Other becomes the new draft, and nothing is sent', async ($, on) => {
+  const filled: string[] = []
+  const entered: string[] = []
+  on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+  answering(on, 'only fix the CSS part')
+  const clock = await setup($, on, filled, 'terminal')
+  await clock.advance(61 * MINUTE)
+  const r: any = await send($, 'fix the login bug')
+  await clock.advance(1000)
+  expect(typeof r.drop).toBe('string')
+  expect(entered).toEqual([])
+  expect(filled.at(-1)).toBe('only fix the CSS part')
+})
+
+test('the 5m cache option holds a send after 6 minutes', { options: { cacheTtl: '5m' } } as any, async ($: any, on: any) => {
+  const entered: string[] = []
+  on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+  const clock = await setup($, on)
+  await clock.advance(6 * MINUTE)
+  const r: any = await send($, 'fix the login bug')
+  expect(typeof r.drop).toBe('string')
+  expect(entered).toEqual([])
+})
+
+test('a resumed session with an old last response is guarded', async ($, on) => {
+  const entered: string[] = []
+  on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+  answering(on, 'Cancel')
+  mock.clock(on, { now: 10_000_000 })
+  mock.store(on)
+  on('session.usage', () => ({ value: usage }))
+  on('session.id', () => ({ value: 's2' }))
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('classic.SessionStart', () => ({}))
+  await $.classic.SessionStart({ source: 'resume', seconds_since_last_response: 2 * 3600, context_tokens: 120_000 } as any)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const r: any = await send($, 'continue')
+  expect(typeof r.drop).toBe('string')
+  expect(entered).toEqual([])
+})
+
+test('a terminal with a phone attached still asks in the dialog', async ($, on) => {
+  const entered: string[] = []
+  on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+  on('session.surfaces', () => ({ value: ['terminal', 'mobile'] }))
+  const asked = answering(on, 'Send anyway')
+  // The session started on the desktop surface, but a terminal is attached now.
+  const clock = await setup($, on)
+  await clock.advance(61 * MINUTE)
+  const r: any = await send($, 'fix the login bug')
+  expect(asked.length).toBe(1)
+  expect(r.drop).toBe(undefined)
+  expect(entered).toEqual(['fix the login bug'])
+})
+
+test('terminal: an answer that comes after the conversation changed sends nothing', async ($, on) => {
+  const entered: string[] = []
+  let sid = 's1'
+  on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+  on('tool.call', { tool: 'AskUserQuestion' }, (_: any, e: any) => {
+    sid = 's9' // /clear ran while the dialog was open
+    return { result: { questions: e.questions, answers: { [e.questions[0].question]: 'Send anyway' } } }
+  })
+  const filled: string[] = []
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.store(on)
+  let current: any = { ...usage, context: { ...usage.context, breakdown: undefined } }
+  on('session.usage', () => ({ value: current }))
+  on('session.id', () => ({ value: sid }))
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('session.measure', (_: any, e: any) => ({ changed: e.changed }))
+  on('prompt.fill', (_: any, e: any) => (filled.push(e.text), { isFilled: true }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  current = usage
+  await $.session.measure({ ...usage, changed: ['context'] })
+  await clock.advance(61 * MINUTE)
+
+  const r: any = await send($, 'fix the login bug')
+  await clock.advance(1000)
+  expect(r.drop).toContain('conversation changed')
+  expect(entered).toEqual([])
+  expect(filled.at(-1)).toBe('fix the login bug')
 })
