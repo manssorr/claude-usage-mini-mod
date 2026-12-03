@@ -259,6 +259,7 @@ for (const answer of ['Cancel', null] as const) {
     const clock = await setup($, on, filled, 'terminal')
     await clock.advance(61 * MINUTE)
     const r: any = await send($, 'fix the login bug')
+    await clock.advance(1000)
     expect(typeof r.drop).toBe('string')
     expect(entered).toEqual([])
     expect(filled.at(-1)).toBe('fix the login bug')
@@ -272,6 +273,34 @@ test('terminal: Edit compact prompt puts the /compact line in the box', async ($
   const clock = await setup($, on, filled, 'terminal')
   await clock.advance(61 * MINUTE)
   const r: any = await send($, 'fix the login bug')
+  await clock.advance(1000)
   expect(typeof r.drop).toBe('string')
   expect(filled.at(-1)?.startsWith('/compact ')).toBe(true)
+})
+
+test('terminal: Compact & send leaves no copy in the box, even when the terminal put the text back twice', async ($, on) => {
+  const entered: string[] = []
+  const filled: string[] = []
+  // The box: what the terminal put back, or the last fill after that.
+  let box = ''
+  let mark = 0
+  const boxText = () => (filled.length > mark ? filled[filled.length - 1]! : box)
+  on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
+  on('prompt.read', () => ({ value: { text: boxText(), cursor: 0 } }))
+  on('session.compact', () => ({ messages: [{ role: 'user', text: 'summary', toolUses: [] }] }))
+  answering(on, 'Compact & send')
+  const clock = await setup($, on, filled, 'terminal')
+  await clock.advance(61 * MINUTE)
+
+  const r: any = await send($, 'fix the login bug')
+  expect(typeof r.drop).toBe('string')
+  // The mod itself puts nothing in the box on the terminal.
+  expect(filled).toEqual([])
+  // The terminal puts the dropped prompt back, here twice.
+  box = 'fix the login bug\nfix the login bug'
+  mark = filled.length
+  await clock.advance(1000)
+
+  expect(boxText()).toBe('')
+  expect(entered).toEqual(['fix the login bug'])
 })

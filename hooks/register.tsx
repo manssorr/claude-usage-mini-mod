@@ -114,13 +114,31 @@ async function afterCompaction($: EngineInterface) {
   if (claimed) await $.prompt.submit({ text: (claimed as Pending).text, asUser: true })
 }
 
+// True when the box holds only copies of the held text. The terminal puts a dropped prompt
+// back in the box by itself, so the text can be there once, twice, or more.
+const onlyHeld = (box: string | undefined, text: string): boolean =>
+  !!text.trim() && !!box?.trim() && box.split(text.trim()).join('').trim() === ''
+
+// Clears the held text from the box, but keeps a draft the person changed.
+async function clearHeldFromBox($: EngineInterface, text: string) {
+  const box = await $.prompt.read().catch(() => undefined)
+  if (onlyHeld(box?.text, text)) await $.prompt.fill({ text: '' }).catch(() => undefined)
+}
+
 // Sends the held prompt as the person's own words, and clears the hold.
 async function sendHeld($: EngineInterface, text: string) {
   await update($, pending, () => null)
-  // The guard put the held text back in the box. Clear it, but keep a draft the person changed.
-  const box = await $.prompt.read().catch(() => undefined)
-  if (box?.text?.trim() === text.trim()) await $.prompt.fill({ text: '' }).catch(() => undefined)
+  await clearHeldFromBox($, text)
   await $.prompt.submit({ text, asUser: true })
+}
+
+// The terminal changes the box after a drop. Work on the box waits until the drop has landed.
+const AFTER_DROP_MS = 300
+function afterDrop($: EngineInterface, work: () => Promise<unknown>) {
+  void (async () => {
+    await $.clock.sleep(AFTER_DROP_MS).catch(() => undefined)
+    await work()
+  })().catch(() => undefined)
 }
 
 // True only while this module's own compaction call runs. A reload starts it at false,
@@ -175,7 +193,8 @@ async function holdReason($: EngineInterface, e: { text: string; attachments?: r
   if (held?.phase === 'compacting' && !compacting) await update($, pending, () => ({ ...held, phase: 'idle' as const }))
   // A prompt with attachments goes through: dropping it would lose the images.
   else if (held?.phase === 'compacting' && !e.attachments?.length) {
-    await $.prompt.fill({ text: e.text }).catch(() => undefined)
+    // The terminal puts a dropped prompt back by itself. A fill there makes a second copy.
+    if (bandIsReachable()) await $.prompt.fill({ text: e.text }).catch(() => undefined)
     return 'Held: compaction is running. Your prompt is back in the box.'
   }
   // The same text sent again while held means "send anyway".
@@ -192,7 +211,7 @@ async function holdReason($: EngineInterface, e: { text: string; attachments?: r
   if (!s || !isCold(s) || tokens < GUARD_MIN_TOKENS || e.attachments?.length) return undefined
 
   await update($, pending, () => ({ text: e.text, tokens, phase: 'idle' as const }))
-  await $.prompt.fill({ text: e.text }).catch(() => undefined)
+  if (bandIsReachable()) await $.prompt.fill({ text: e.text }).catch(() => undefined)
   return `Held: cache cold (${tok(tokens)}). Pick an option above the prompt.`
 }
 
@@ -216,21 +235,27 @@ async function askHeld($: EngineInterface, held: Pending): Promise<'send' | stri
 
   if (answer === ASK.send) {
     await update($, pending, () => null)
-    const box = await $.prompt.read().catch(() => undefined)
-    if (box?.text?.trim() === held.text.trim()) await $.prompt.fill({ text: '' }).catch(() => undefined)
+    await clearHeldFromBox($, held.text)
     return 'send'
   }
   if (answer === ASK.compact) {
-    // Not awaited: the compaction must start after this hook returns, not inside it.
-    void compactAndSend($, held).catch(() => undefined)
+    // After the drop: the compaction must start outside this hook, and the box is empty while it runs.
+    afterDrop($, async () => {
+      await clearHeldFromBox($, held.text)
+      await compactAndSend($, held)
+    })
     return 'Compacting first. Your prompt sends by itself after.'
   }
   if (answer === ASK.edit) {
-    await manualCompact($, held)
+    afterDrop($, () => manualCompact($, held))
     return 'Edit the /compact line in the box and press Enter. Your prompt sends after the compaction.'
   }
-  // Cancel, Escape, or free text under "Other": keep the prompt in the box, send nothing.
+  // Cancel, Escape, or free text under "Other": the prompt stays in the box once, and nothing is sent.
   await update($, pending, () => null)
+  afterDrop($, async () => {
+    const box = await $.prompt.read().catch(() => undefined)
+    if (!box?.text?.trim() || onlyHeld(box.text, held.text)) await $.prompt.fill({ text: held.text }).catch(() => undefined)
+  })
   return 'Not sent. Your prompt is back in the box.'
 }
 
