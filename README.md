@@ -11,13 +11,30 @@ A Claude Code mod that puts a small band above the prompt box.
   - **Edit compact prompt**: put a `/compact` line in the box so you can change it. The held prompt goes out after the compaction.
   - **Send anyway**: send the prompt now. The box is cleared.
   - **Cancel**: drop the hold.
-- In the terminal, type `/usage-mini cancel` to stop a held prompt while it waits for a compaction.
+- Model switch: each model has its own cache. When the cache is warm and the context is large, `/model` asks first and shows the engine's cost estimate. A send on a new model with no cache is held like a cold send. A switch back inside the cache life stays warm.
+- Effort switch: on a model that takes effort for the whole request, a new effort level writes the whole conversation to the cache again. When the cache is warm, the mod asks: keep the old level for this turn, or use the new one. If the new level kept the cache, the mod learns that and does not ask again on that model.
+- Receipts: after a cold send, a line says what it paid. A rewrite while the cache looked warm (tools, system prompt) is reported too.
+- Keepwarm (off by default): a ping reads the cache a little before it goes cold, up to 3 pings per break at `1h` (6 at `5m`). Each ping costs tokens.
+
+## Commands
+
+| Command | |
+| --- | --- |
+| `/usage-mini` or `/usage-mini stats` | Cache state, and the cache tokens read and written this session. |
+| `/usage-mini cancel` | Stop a held prompt while it waits for a compaction. |
+| `/usage-mini test` | Hold the next send as if the cache were cold, to try the dialog. |
+| `/usage-mini keepwarm on` / `off` | Turn keepwarm on or off for this session. |
 
 ## Options
 
 | Option | Default | |
 | --- | --- | --- |
-| `cacheTtl` | `1h` | How long the prompt cache stays warm after each reply: `1h` or `5m`. Change it with `/plugin configure usage-mini@claude-usage-mini-mod`. |
+| `cacheTtl` | `1h` | How long the prompt cache stays warm after each request: `1h` or `5m`. |
+| `guardTokens` | `50000` | The guard holds a cold send only when it writes at least this many tokens. `0` turns the guard off. |
+| `display` | `band` | `band`: the row above the prompt. `status`: the status line, with no row. |
+| `keepwarm` | `off` | `on`: keepwarm pings in every session. |
+
+Change an option with `/plugin configure usage-mini@claude-usage-mini-mod`.
 
 ## Install
 

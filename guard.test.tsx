@@ -177,7 +177,8 @@ test('sending the /compact line changes the band from "edit" to "compacting"', a
   const entered: string[] = []
   const filled: string[] = []
   on('prompt.submit', (_: any, e: any) => (entered.push(e.text), { text: e.text }))
-  on('command.run', (_: any, e: any) => ({ text: `ran ${e.command}` }))
+  // The engine's /compact runs the compaction inside the command: the command stays open here.
+  on('command.run', () => new Promise(() => undefined))
   on('session.compact', () => {
     throw new Error('$.session.compact: not available in a headless (-p / SDK) session yet: compaction here runs inside a turn (a /compact prompt)')
   })
@@ -192,7 +193,7 @@ test('sending the /compact line changes the band from "edit" to "compacting"', a
   expect(await ui.find({ type: 'Text', text: /Edit the \/compact prompt/ })).toBeTruthy()
 
   // The person presses Enter on the /compact line.
-  await $.command.run({ command: 'compact', args: 'x' } as any)
+  void $.command.run({ command: 'compact', args: 'x' } as any)
   await clock.settle()
   expect(await ui.find({ type: 'Text', text: /Edit the \/compact prompt/ })).toBeFalsy()
   expect(await ui.find({ type: 'Text', text: /Compacting/ })).toBeTruthy()

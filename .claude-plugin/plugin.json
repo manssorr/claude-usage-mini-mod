@@ -1,7 +1,7 @@
 {
   "name": "usage-mini",
-  "version": "0.1.1",
-  "description": "Two-line band: 5h and 7d limits, context fill, and prompt cache warmth.",
+  "version": "0.2.0",
+  "description": "Two-line band: 5h and 7d limits, context fill, and prompt cache warmth. Guards cold, model-switch and effort-switch cache rewrites. Optional keepwarm pings.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "cacheTtl": {
@@ -12,6 +12,33 @@
       "options": [
         "1h",
         "5m"
+      ]
+    },
+    "guardTokens": {
+      "type": "number",
+      "title": "Guard threshold (tokens)",
+      "description": "The guard holds a cold send only when it would write at least this many tokens to the cache. 0 turns the guard off.",
+      "default": 50000,
+      "min": 0
+    },
+    "display": {
+      "type": "string",
+      "title": "Display",
+      "description": "band: the row above the prompt (the default). status: the status line under the prompt, with no row. A held prompt always shows its row.",
+      "default": "band",
+      "options": [
+        "band",
+        "status"
+      ]
+    },
+    "keepwarm": {
+      "type": "string",
+      "title": "Keepwarm",
+      "description": "on: a ping reads the cache a little before it goes cold, up to 3 pings per break at 1h (6 at 5m). Each ping costs tokens. off (the default): use /usage-mini keepwarm on for one session.",
+      "default": "off",
+      "options": [
+        "off",
+        "on"
       ]
     }
   }
