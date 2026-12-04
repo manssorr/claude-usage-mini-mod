@@ -135,8 +135,16 @@ function statusText(s: Snapshot): string {
   return parts.join(' · ')
 }
 
+let statusCleared = false
 async function showStatus($: EngineInterface) {
-  if (display !== 'status') return
+  if (display !== 'status') {
+    // A reload from the status display to the band: the old status line goes away once.
+    if (!statusCleared) {
+      statusCleared = true
+      $.ui.status(undefined)
+    }
+    return
+  }
   const s = await read($, snapshot)
   $.ui.status(s ? statusText(s) : undefined)
 }
@@ -615,7 +623,8 @@ export const register: Register = (on, options) => {
   let ticker: Timer | undefined
   cacheTtlMs = options.cacheTtl === '5m' ? TTL_MS['5m'] : TTL_MS['1h']
   const threshold = Number(options.guardTokens)
-  guardMinTokens = options.guardTokens === undefined || !Number.isFinite(threshold) || threshold < 0 ? 50_000 : threshold
+  guardMinTokens =
+    options.guardTokens === undefined || options.guardTokens === null || options.guardTokens === '' || !Number.isFinite(threshold) || threshold < 0 ? 50_000 : threshold
   display = options.display === 'status' ? 'status' : 'band'
   keepwarm = options.keepwarm === 'on'
   // A reload runs register again. The request history starts over with it.
@@ -629,6 +638,8 @@ export const register: Register = (on, options) => {
   coldSend = undefined
   testOnce = false
   stats = zeroStats()
+  compactSeen = compactRunning = statusCleared = pingFailed = false
+  pingsThisBreak = 0
 
   // Resume or fork: the cache time comes from the age of the last response.
   on('classic.SessionStart', async ($, e, next) => {
@@ -733,6 +744,8 @@ export const register: Register = (on, options) => {
 
   // /model: the new model has no cache for this conversation. Ask first, with the engine's own estimate.
   on('classic.PreModelSwitch', async ($, e, next) => {
+    // A switch the person refused gets no PostModelSwitch, so the last question ends here.
+    askedSwitch = undefined
     const result = await next(e)
     const interactive = e.source === 'command' || e.source === 'picker'
     if (
@@ -741,7 +754,7 @@ export const register: Register = (on, options) => {
       !e.prompt_cache_warm ||
       guardMinTokens <= 0 ||
       e.context_tokens < guardMinTokens ||
-      modelAt.has(e.to_model)
+      (await $.clock.now()) - (modelAt.get(e.to_model) ?? -Infinity) < cacheTtlMs
     )
       return result
     askedSwitch = e.to_model
@@ -789,14 +802,18 @@ export const register: Register = (on, options) => {
     await update($, pending, p => (p?.phase === 'manual' ? { ...p, phase: 'running' as const } : p)).catch(() => undefined)
     compactSeen = false
     compactRunning = true
+    let result: Awaited<ReturnType<typeof next>> | undefined
     try {
-      return await next(e)
+      result = await next(e)
+      return result
     } finally {
-      // The command ended and no compaction started: it failed before the session.compact hook.
-      // When one started, the session.compact hook below ends the 'running' phase.
+      // When a compaction started, the session.compact hook below ends the 'running' phase.
+      // No compaction yet: a command that printed text (or threw) ran to its end, so it failed.
+      // A command with no text queued a prompt for a turn (an SDK host): the compaction can
+      // still come. The hold stays 'running' for it, and the band shows the /compact line.
       if (!compactSeen) {
         compactRunning = false
-        await compactFailed($, 'the compaction did not start')
+        if (result === undefined || result.text !== undefined) await compactFailed($, 'the compaction did not start')
       }
     }
   })
@@ -806,6 +823,7 @@ export const register: Register = (on, options) => {
   on('session.compact', async ($, e, next) => {
     if (e.trigger === 'precompute' || e.agentId) return next(e)
     compactSeen = true
+    compactRunning = true
     let result: Awaited<ReturnType<typeof next>>
     try {
       result = await next(e)
@@ -832,9 +850,10 @@ export const register: Register = (on, options) => {
     coldSend = undefined
     effortProbe = undefined
     keepEffort = undefined
+    // The next session has its own cache: the band does not carry this one's time or size.
+    await update($, snapshot, () => null)
     if (e.reason === 'clear') {
       stats = zeroStats()
-      await update($, snapshot, () => null)
     } else {
       ticker?.cancel()
       ticker = undefined

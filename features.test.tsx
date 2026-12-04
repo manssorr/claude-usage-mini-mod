@@ -305,6 +305,38 @@ test('a compaction logs a receipt: size before and after, and what the summarize
   ])
 })
 
+test('a /model switch the person refused does not let a later cold switch skip the guard', async ($: any, on: any) => {
+  const w = await world($, on, 'Cancel')
+  await w.step(WARM)
+  const pre: any = await $.classic.PreModelSwitch({ ...switchTo(SONNET), hook_event_name: 'PreModelSwitch' } as any)
+  expect(pre.permissionDecision).toBe('ask')
+  // The person says no: no PostModelSwitch comes. Later, on a cold cache, /model asks nothing.
+  await w.clock.advance(61 * MINUTE)
+  const cold = { ...switchTo(SONNET), prompt_cache_warm: false }
+  const again: any = await $.classic.PreModelSwitch({ ...cold, hook_event_name: 'PreModelSwitch' } as any)
+  expect(again.permissionDecision).toBe(undefined)
+  await $.classic.PostModelSwitch(cold as any)
+  const r: any = await w.send('next')
+  expect(typeof r.drop).toBe('string')
+})
+
+test('a /compact command that only queues a turn keeps the hold, and the compaction after it sends the prompt', async ($: any, on: any) => {
+  // An SDK host: the command prints nothing and the compaction runs later, inside a turn.
+  on('command.run', { command: 'compact' }, () => ({}))
+  on('session.compact', () => ({ messages: [{ role: 'user', text: 'summary', toolUses: [] }] }))
+  const w = await world($, on, 'Edit compact prompt')
+  await w.step(WARM)
+  await w.clock.advance(61 * MINUTE)
+  await w.send('next')
+  await w.clock.advance(1_000)
+  await $.command.run({ command: 'compact', args: 'x' } as any)
+  await w.clock.settle()
+  expect(w.logs.some(l => l.includes('compaction failed'))).toBe(false)
+  await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 'old', toolUses: [] }] } as any)
+  await w.clock.settle()
+  expect(w.entered).toEqual(['next'])
+})
+
 test('a "running" hold left by a lost /compact is shown as the /compact line, not "compacting"', async ($: any, on: any) => {
   on('command.run', { command: 'compact' }, () => ({ text: 'Error during compaction' }))
   const w = await world($, on, 'Edit compact prompt')
