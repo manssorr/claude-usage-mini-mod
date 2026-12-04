@@ -16,9 +16,16 @@ const usageWith = (api: any) => ({
 
 const BAND = { plugin: 'usage-mini', component: 'AbovePrompt', requestId: 'above', props: {} } as const
 
-async function world($: any, on: any, answer: string | null = 'Cancel') {
+async function world($: any, on: any, answer: string | null = 'Cancel', seed?: Record<string, unknown>) {
   const clock = mock.clock(on, { now: 1_000_000 })
-  mock.store(on)
+  // With a seed, the test keeps the store object, so it can read what is left at the end.
+  const store: Record<string, unknown> = { ...seed }
+  if (seed) {
+    on('store.get', (_: any, e: any) => ({ value: store[e.key] }))
+    on('store.set', (_: any, e: any) => ((store[e.key] = e.value), { value: undefined }))
+    on('store.delete', (_: any, e: any) => (delete store[e.key], { value: undefined }))
+    on('store.keys', () => ({ value: Object.keys(store) }))
+  } else mock.store(on)
   const logs: string[] = []
   const status: (string | undefined)[] = []
   const entered: string[] = []
@@ -69,7 +76,7 @@ async function world($: any, on: any, answer: string | null = 'Cancel') {
   }
   const send = (text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
   const run = (args: string) => $.command.run({ command: 'usage-mini', args } as any)
-  return { clock, logs, status, entered, questions, seen, forks, filled, step, send, run }
+  return { clock, logs, status, entered, questions, seen, forks, filled, step, send, run, store }
 }
 
 const switchTo = (to: string, from = OPUS) => ({
@@ -84,6 +91,20 @@ const switchTo = (to: string, from = OPUS) => ({
   cache_ttl: '1h',
   estimated_cache_write_usd: 1.44,
   pricing: 'catalog',
+})
+
+test('session start removes cache entries of other sessions older than 30 days', async ($: any, on: any) => {
+  const DAY = 24 * 60 * MINUTE
+  const now = 1_000_000
+  const w = await world($, on, 'Cancel', {
+    'cache:old': { signature: 'a', at: now - 31 * DAY },
+    'cache:new': { signature: 'b', at: now - 29 * DAY },
+    'cache:bad': 'not an entry',
+    'cache:s1': { signature: 'c', at: now - 60 * DAY },
+    perMessageEffort: [OPUS],
+  })
+  // Kept: the 29-day entry, the current session's 60-day entry, and the effort key.
+  expect(Object.keys(w.store).sort()).toEqual(['cache:new', 'cache:s1', 'perMessageEffort'])
 })
 
 test('/usage-mini test holds a warm send once', async ($: any, on: any) => {
