@@ -39,6 +39,9 @@ type SavedCache = { signature: string; at: number }
 let resumedAt: number | undefined
 let resumedTokens: number | undefined
 const cacheKey = (sessionId: string) => `cache:${sessionId}`
+// A session that ends without a compaction keeps its entry. Entries older than this go at
+// session start, so the store does not grow with each session.
+const PRUNE_AFTER_MS = 30 * 24 * 60 * MINUTE
 
 // Each model keeps its own cache entry. So does each effort level, on a model that takes
 // effort as a setting of the whole request. The mod tracks the last main request,
@@ -327,6 +330,20 @@ async function ping($: EngineInterface) {
   await $.store.set(cacheKey(await $.session.id()), { signature: req.signature, at: now } satisfies SavedCache).catch(() => undefined)
   await showStatus($)
   await scheduleKeepwarm($)
+}
+
+// Removes cache entries of other sessions that are older than PRUNE_AFTER_MS, or not readable.
+// The current session's entry stays: a resume needs it. Keys of other kinds stay too.
+async function pruneOld($: EngineInterface) {
+  const now = await $.clock.now()
+  const own = cacheKey(await $.session.id())
+  const keys = await $.store.keys().catch(() => [] as string[])
+  for (const key of keys) {
+    if (!key.startsWith('cache:') || key === own) continue
+    const saved = (await $.store.get(key).catch(() => undefined)) as Partial<SavedCache> | undefined
+    if (typeof saved?.at === 'number' && now - saved.at < PRUNE_AFTER_MS) continue
+    await $.store.delete(key).catch(() => undefined)
+  }
 }
 
 // A compaction replaces the context. The old cache entry no longer applies, and the next send
@@ -659,6 +676,7 @@ export const register: Register = (on, options) => {
     const learned = await $.store.get(EFFORT_KEY).catch(() => undefined)
     if (Array.isArray(learned)) perMessageEffort = new Set(learned.filter((x): x is string => typeof x === 'string'))
     await refresh($, true)
+    await pruneOld($).catch(() => undefined)
     ticker?.cancel()
     ticker = $.clock.every(MINUTE, async () => {
       const now = await $.clock.now()
